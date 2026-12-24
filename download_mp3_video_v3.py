@@ -1,6 +1,7 @@
 import glob
 import os
 import shutil
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -11,8 +12,12 @@ from tqdm import tqdm
 AUDIO_EXTS = ('.mp3', '.m4a', '.webm', '.opus', '.ogg')
 MP3_BITRATE = '64'  # kbps，讲话类内容足够清楚，体积大约只有原来的三分之一
 BILIBILI_DOMAINS = ('bilibili.com', 'b23.tv')
+MAX_WORKERS = 3
 MAX_RETRIES = 3
 RETRY_DELAYS = (5, 15, 30)
+COOKIE_LOCK = threading.Lock()
+TMP_LOCK = threading.Lock()
+TMP_DIR_NAME = '.download_tmp'
 CHROME_COOKIES = os.path.expanduser(
     '~/Library/Application Support/Google/Chrome/Default/Cookies'
 )
@@ -68,14 +73,48 @@ def list_audio_files(download_directory):
     return files
 
 
-def snapshot_audio_files(download_directory):
-    snapshot = {}
-    for path in list_audio_files(download_directory):
-        try:
-            snapshot[path] = os.path.getmtime(path)
-        except OSError:
+def make_work_directory(download_directory):
+    tmp_root = os.path.join(download_directory, TMP_DIR_NAME)
+    with TMP_LOCK:
+        os.makedirs(tmp_root, exist_ok=True)
+        return tempfile.mkdtemp(prefix='job_', dir=tmp_root)
+
+
+def reset_work_directory(work_directory):
+    if not os.path.isdir(work_directory):
+        os.makedirs(work_directory, exist_ok=True)
+        return
+    for name in os.listdir(work_directory):
+        path = os.path.join(work_directory, name)
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def move_finished_audio(work_directory, download_directory):
+    moved = []
+    for path in list_audio_files(work_directory):
+        if not path.lower().endswith('.mp3'):
             continue
-    return snapshot
+        destination = os.path.join(download_directory, os.path.basename(path))
+        os.replace(path, destination)
+        moved.append(destination)
+    return moved
+
+
+def cleanup_work_directory(work_directory, download_directory):
+    shutil.rmtree(work_directory, ignore_errors=True)
+    tmp_root = os.path.join(download_directory, TMP_DIR_NAME)
+    with TMP_LOCK:
+        try:
+            if os.path.isdir(tmp_root) and not os.listdir(tmp_root):
+                os.rmdir(tmp_root)
+        except OSError:
+            pass
 
 
 def format_size(num_bytes):
@@ -210,6 +249,10 @@ class DownloadProgress:
                 item['detail'] = detail
             self._refresh_locked()
 
+    def get_title(self, url, default=None):
+        with self.lock:
+            return self.items.get(url, {}).get('title') or default
+
     def finish_item(self, url, ok, title=None, message=None):
         with self.lock:
             item = self.items.setdefault(url, {
@@ -254,19 +297,16 @@ class DownloadProgress:
 
         self.bar.n = int(total_percent * 10)
         if active:
-            current = active[0]
-            stage = STAGE_LABELS.get(current['stage'], '处理中')
-            title = shorten_text(current['title'])
-            detail = current['detail']
-            current_text = f'{stage}《{title}》'
-            if detail:
-                current_text = f'{current_text}  {detail}'
-            if len(active) > 1:
-                current_text = f'{current_text}  另外还有 {len(active) - 1} 个进行中'
+            parts = []
+            for item in active[:MAX_WORKERS]:
+                stage = STAGE_LABELS.get(item['stage'], '处理中')
+                title = shorten_text(item['title'], 14)
+                parts.append(f'{stage}《{title}》')
+            current_text = f'同时进行 {len(active)} 个：' + '；'.join(parts)
         elif self.finished >= self.total_items:
             current_text = '全部任务已结束'
         elif self.finished:
-            current_text = '准备下一个'
+            current_text = '准备下一批'
         else:
             current_text = '准备开始'
 
@@ -394,7 +434,7 @@ def download_video(url, download_directory, progress=None):
 
     progress.start_item(url)
     progress.update_item(url, stage='extract', percent=3, detail='正在读取视频信息')
-    before = snapshot_audio_files(download_directory)
+    work_directory = None
     logger = DownloadLogger(progress)
     title = url
 
@@ -402,26 +442,26 @@ def download_video(url, download_directory, progress=None):
     use_cookies = False
     cookie_retried = False
     try:
+        work_directory = make_work_directory(download_directory)
         for attempt in range(MAX_RETRIES + 1):
             logger.last_error = None
+            reset_work_directory(work_directory)
             try:
                 with yt_dlp.YoutubeDL(
-                    build_ydl_opts(download_directory, progress, url, logger, use_cookies=use_cookies)
+                    build_ydl_opts(work_directory, progress, url, logger, use_cookies=use_cookies)
                 ) as ydl:
+                    if use_cookies:
+                        with COOKIE_LOCK:
+                            ydl.cookiejar
                     retcode = ydl.download([url])
-                    title = progress.items.get(url, {}).get('title') or title
+                    title = progress.get_title(url, title)
 
-                after = snapshot_audio_files(download_directory)
-                new_or_updated = [
-                    path for path, mtime in after.items()
-                    if path not in before or mtime > before[path]
-                ]
                 if retcode:
                     raise Exception(logger.last_error or f'yt-dlp 退出码 {retcode}')
-                if not after:
+
+                moved = move_finished_audio(work_directory, download_directory)
+                if not moved:
                     raise Exception('下载结束了，但文件夹里没有音频文件')
-                if not new_or_updated and not before:
-                    raise Exception('这次没有生成新的音频文件')
 
                 progress.finish_item(url, True, title=title)
                 return True
@@ -458,11 +498,13 @@ def download_video(url, download_directory, progress=None):
         progress.finish_item(url, False, title=title, message=message)
         return False
     finally:
+        if work_directory:
+            cleanup_work_directory(work_directory, download_directory)
         if own_progress:
             progress.close()
 
 
-def download_from_file(file_path, download_directory, max_workers=4):
+def download_from_file(file_path, download_directory, max_workers=MAX_WORKERS):
     """从文本文件中读取URL并下载视频。"""
     with open(file_path, 'r') as file:
         urls = [url.strip() for url in file.readlines() if url.strip()]
@@ -471,12 +513,14 @@ def download_from_file(file_path, download_directory, max_workers=4):
         print('这个文件里没有可用的链接。')
         return 0, 0
 
+    max_workers = max(1, min(max_workers, len(urls), MAX_WORKERS))
     # B 站对并发请求敏感，同时发起多个请求会触发 412 限流
     if any(is_bilibili(url) for url in urls):
         max_workers = min(max_workers, 3)
-        print(f'检测到 B 站链接，并发数已降为 {max_workers}（避免 412 限流）')
+        print(f'检测到 B 站链接，将同时下载 {max_workers} 个（避免 412 限流）')
 
     print(f'准备下载 {len(urls)} 个音频')
+    print(f'同时下载：{max_workers} 个，完成一个就会立刻开始下一个')
     print(f'保存位置：{os.path.abspath(download_directory)}')
     print(f'输出格式：{MP3_BITRATE} kbps 单声道 MP3，适合听讲话，体积更小。')
     print('下载过程中会显示当前阶段、速度和剩余时间。\n')
