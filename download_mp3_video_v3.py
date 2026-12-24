@@ -1,12 +1,18 @@
 import glob
 import os
+import shutil
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import yt_dlp
 from tqdm import tqdm
 
 AUDIO_EXTS = ('.mp3', '.m4a', '.webm', '.opus', '.ogg')
+MP3_BITRATE = '64'  # kbps，讲话类内容足够清楚，体积大约只有原来的三分之一
+BILIBILI_DOMAINS = ('bilibili.com', 'b23.tv')
+MAX_RETRIES = 3
+RETRY_DELAYS = (5, 15, 30)
 CHROME_COOKIES = os.path.expanduser(
     '~/Library/Application Support/Google/Chrome/Default/Cookies'
 )
@@ -21,11 +27,38 @@ STAGE_LABELS = {
 }
 
 
-def cookie_opts():
-    """YouTube 目前常要求登录态，优先复用本机 Chrome 登录信息。"""
-    if os.path.exists(CHROME_COOKIES):
+def is_bilibili(url):
+    return any(domain in url for domain in BILIBILI_DOMAINS)
+
+
+def cookie_opts(use_cookies=False):
+    """仅在需要登录态时复用本机 Chrome 登录信息。"""
+    if use_cookies and os.path.exists(CHROME_COOKIES):
         return {'cookiesfrombrowser': ('chrome',)}
     return {}
+
+
+def js_runtime_opts():
+    """YouTube 默认只启用 deno；本机若只有 node，也要显式打开。"""
+    runtimes = {}
+    for name in ('deno', 'node', 'bun'):
+        path = shutil.which(name)
+        if path:
+            runtimes[name] = {'path': path}
+    return runtimes
+
+
+def needs_cookie_retry(message):
+    lowered = str(message or '').lower()
+    return any(token in lowered for token in (
+        'sign in to confirm',
+        'not a bot',
+        'login required',
+        'requested format is not available',
+        'only images are available',
+        'confirm you’re not a bot',
+        "confirm you're not a bot",
+    ))
 
 
 def list_audio_files(download_directory):
@@ -101,6 +134,12 @@ def humanize_error(message):
         return '这个视频目前无法访问。'
     if 'http error 403' in lowered:
         return '下载被拒绝了，请稍后重试，或先重新登录 YouTube。'
+    if '412' in lowered or 'precondition failed' in lowered:
+        return 'B 站请求被限流了，请稍后重试，或减少同时下载的数量。'
+    if 'requested format is not available' in lowered or 'only images are available' in lowered:
+        return '没有解析到可下载的音频。请稍后重试，或先用 Chrome 登录 YouTube。'
+    if 'timed out' in lowered or 'timeout' in lowered:
+        return '连接超时了。请检查网络后重试。'
     last_line = text.splitlines()[-1] if text else '下载失败'
     return last_line[:180]
 
@@ -238,7 +277,7 @@ class DownloadProgress:
         )
 
 
-def build_ydl_opts(download_directory, progress, url, logger):
+def build_ydl_opts(download_directory, progress, url, logger, use_cookies=False):
     stable_speed = {'value': None}
     stable_eta = {'value': None}
 
@@ -309,7 +348,7 @@ def build_ydl_opts(download_directory, progress, url, logger):
             )
 
     opts = {
-        'format': 'bestaudio/best',
+        'format': 'worstaudio/bestaudio/best',
         'outtmpl': os.path.join(download_directory, '%(title)s.%(ext)s'),
         'noplaylist': False,
         'quiet': True,
@@ -320,10 +359,28 @@ def build_ydl_opts(download_directory, progress, url, logger):
         'postprocessors': [{
             'key': 'FFmpegExtractAudio',
             'preferredcodec': 'mp3',
-            'preferredquality': '0',
+            'preferredquality': MP3_BITRATE,
         }],
+        'postprocessor_args': {
+            'extractaudio': ['-ar', '22050', '-ac', '1'],
+        },
+        'retries': 10,
+        'fragment_retries': 10,
+        'socket_timeout': 30,
+        'remote_components': ['ejs:github'],
     }
-    opts.update(cookie_opts())
+    runtimes = js_runtime_opts()
+    if runtimes:
+        opts['js_runtimes'] = runtimes
+    if is_bilibili(url):
+        # B 站反爬要求 Origin/Referer，否则返回 412
+        opts['http_headers'] = {
+            'Origin': 'https://www.bilibili.com',
+            'Referer': 'https://www.bilibili.com/',
+        }
+        opts['sleep_interval'] = 2
+        opts['max_sleep_interval'] = 5
+    opts.update(cookie_opts(use_cookies))
     return opts
 
 
@@ -341,27 +398,63 @@ def download_video(url, download_directory, progress=None):
     logger = DownloadLogger(progress)
     title = url
 
+    last_error = None
+    use_cookies = False
+    cookie_retried = False
     try:
-        with yt_dlp.YoutubeDL(build_ydl_opts(download_directory, progress, url, logger)) as ydl:
-            retcode = ydl.download([url])
-            title = progress.items.get(url, {}).get('title') or title
+        for attempt in range(MAX_RETRIES + 1):
+            logger.last_error = None
+            try:
+                with yt_dlp.YoutubeDL(
+                    build_ydl_opts(download_directory, progress, url, logger, use_cookies=use_cookies)
+                ) as ydl:
+                    retcode = ydl.download([url])
+                    title = progress.items.get(url, {}).get('title') or title
 
-        after = snapshot_audio_files(download_directory)
-        new_or_updated = [
-            path for path, mtime in after.items()
-            if path not in before or mtime > before[path]
-        ]
-        if retcode:
-            raise Exception(logger.last_error or f'yt-dlp 退出码 {retcode}')
-        if not after:
-            raise Exception('下载结束了，但文件夹里没有音频文件')
-        if not new_or_updated and not before:
-            raise Exception('这次没有生成新的音频文件')
+                after = snapshot_audio_files(download_directory)
+                new_or_updated = [
+                    path for path, mtime in after.items()
+                    if path not in before or mtime > before[path]
+                ]
+                if retcode:
+                    raise Exception(logger.last_error or f'yt-dlp 退出码 {retcode}')
+                if not after:
+                    raise Exception('下载结束了，但文件夹里没有音频文件')
+                if not new_or_updated and not before:
+                    raise Exception('这次没有生成新的音频文件')
 
-        progress.finish_item(url, True, title=title)
-        return True
+                progress.finish_item(url, True, title=title)
+                return True
+            except Exception as e:
+                last_error = logger.last_error or e
+                error_text = str(last_error).lower()
+                if (
+                    not cookie_retried
+                    and not use_cookies
+                    and cookie_opts(True)
+                    and needs_cookie_retry(last_error)
+                ):
+                    cookie_retried = True
+                    use_cookies = True
+                    progress.write(f'未登录解析失败，改用 Chrome 登录信息重试：{shorten_text(url, 48)}')
+                    progress.update_item(url, stage='extract', percent=3, detail='改用登录信息重试')
+                    continue
+                can_retry = (
+                    is_bilibili(url)
+                    and ('412' in error_text or 'precondition failed' in error_text)
+                    and attempt < MAX_RETRIES - 1
+                )
+                if not can_retry:
+                    raise
+                delay = RETRY_DELAYS[attempt]
+                progress.write(f'B 站限流，{delay} 秒后重试：{shorten_text(url, 48)}')
+                progress.update_item(
+                    url, stage='extract', percent=3, detail=f'限流重试 {attempt + 1}/{MAX_RETRIES}'
+                )
+                time.sleep(delay)
+        raise Exception(last_error or '下载失败')
     except Exception as e:
-        message = humanize_error(logger.last_error or e)
+        message = humanize_error(logger.last_error or last_error or e)
         progress.finish_item(url, False, title=title, message=message)
         return False
     finally:
@@ -378,8 +471,14 @@ def download_from_file(file_path, download_directory, max_workers=4):
         print('这个文件里没有可用的链接。')
         return 0, 0
 
+    # B 站对并发请求敏感，同时发起多个请求会触发 412 限流
+    if any(is_bilibili(url) for url in urls):
+        max_workers = min(max_workers, 3)
+        print(f'检测到 B 站链接，并发数已降为 {max_workers}（避免 412 限流）')
+
     print(f'准备下载 {len(urls)} 个音频')
     print(f'保存位置：{os.path.abspath(download_directory)}')
+    print(f'输出格式：{MP3_BITRATE} kbps 单声道 MP3，适合听讲话，体积更小。')
     print('下载过程中会显示当前阶段、速度和剩余时间。\n')
 
     progress = DownloadProgress(len(urls))
